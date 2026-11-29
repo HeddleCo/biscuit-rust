@@ -34,6 +34,7 @@ impl super::Authorizer {
             max_facts: limits.max_facts,
             max_iterations: limits.max_iterations,
             max_time: Duration::from_nanos(limits.max_time),
+            ..Default::default()
         };
 
         let execution_time = Duration::from_nanos(execution_time);
@@ -334,6 +335,7 @@ mod tests {
                 max_facts: 42,
                 max_iterations: 42,
                 max_time: Duration::from_secs(1),
+                ..Default::default()
             })
             .code_with_params(
                 r#"
@@ -366,6 +368,7 @@ mod tests {
                 max_facts: 42,
                 max_iterations: 42,
                 max_time: Duration::from_secs(1),
+                ..Default::default()
             })
             .code_with_params(
                 r#"
@@ -424,6 +427,7 @@ mod tests {
                 max_facts: 42,
                 max_iterations: 42,
                 max_time: Duration::from_secs(1),
+                ..Default::default()
             })
             .code(
                 r#"
@@ -458,6 +462,7 @@ mod tests {
                 max_facts: 42,
                 max_iterations: 42,
                 max_time: Duration::from_secs(1),
+                ..Default::default()
             })
             .code(
                 r#"

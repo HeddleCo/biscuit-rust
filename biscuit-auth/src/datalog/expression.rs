@@ -6,7 +6,7 @@ use crate::{builder, error};
 
 use super::{MapKey, SymbolIndex, Term};
 use super::{SymbolTable, TemporarySymbolTable};
-use regex::Regex;
+use regex::RegexBuilder;
 use std::sync::Arc;
 use std::{
     collections::HashMap,
@@ -366,9 +366,11 @@ impl Binary {
             }
             (Binary::Regex, Term::Str(s), Term::Str(r)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(r)) {
-                    (Some(s), Some(r)) => Ok(Term::Bool(
-                        Regex::new(r).map(|re| re.is_match(s)).unwrap_or(false),
-                    )),
+                    (Some(s), Some(r)) => {
+                        spend(symbols, REGEX_STEPS + s.len() + r.len())?;
+                        let regex = RegexBuilder::new(r).size_limit(REGEX_SIZE_LIMIT).build();
+                        Ok(Term::Bool(regex.map(|re| re.is_match(s)).unwrap_or(false)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(r)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
@@ -383,6 +385,7 @@ impl Binary {
             (Binary::Add, Term::Str(s1), Term::Str(s2)) => {
                 match (symbols.get_symbol(s1), symbols.get_symbol(s2)) {
                     (Some(s1), Some(s2)) => {
+                        spend(symbols, s1.len() + s2.len())?;
                         let s = format!("{s1}{s2}");
                         let sym = symbols.insert(&s);
                         Ok(Term::Str(sym))
@@ -574,6 +577,19 @@ impl Binary {
     }
 }
 
+/// A pattern compiling past this is false, like an invalid one, and every `matches`
+/// spends [`REGEX_STEPS`] for the compile, plus one step per pattern and input byte.
+const REGEX_SIZE_LIMIT: usize = 1 << 16;
+const REGEX_STEPS: usize = 4096;
+
+/// Spends `n` of the run's [`super::Steps`], when it has a budget.
+fn spend(symbols: &TemporarySymbolTable, n: usize) -> Result<(), error::Expression> {
+    match symbols.steps {
+        Some(steps) if !steps.spend(n as u64) => Err(error::Expression::TooManySteps),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug)]
 enum StackElem {
     Closure(Vec<u32>, Vec<Op>),
@@ -590,7 +606,7 @@ impl Expression {
         let mut stack: Vec<StackElem> = Vec::new();
 
         for op in self.ops.iter() {
-            // println!("op: {:?}\t| stack: {:?}", op, stack);
+            spend(symbols, 1)?;
 
             match op {
                 Op::Value(Term::Variable(i)) => match values.get(i) {

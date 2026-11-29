@@ -8,6 +8,7 @@ use crate::error::Execution;
 use crate::time::Instant;
 use crate::token::{Scope, DATALOG_3_1, DATALOG_3_3, MIN_SCHEMA_VERSION};
 use crate::{builder, error};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::convert::AsRef;
 use std::fmt;
@@ -143,16 +144,19 @@ impl Rule {
         rule_origin: usize,
         symbols: &'a SymbolTable,
         extern_funcs: &'a HashMap<String, ExternFunc>,
+        steps: &'a Steps,
     ) -> impl Iterator<Item = Result<(Origin, Fact), error::Expression>> + 'a
     where
         IT: Iterator<Item = (&'a Origin, &'a Fact)> + Clone + 'a,
     {
         let head = self.head.clone();
         let variables = MatchedVariables::new(self.variables_set());
+        let facts = facts.take_while(move |_| steps.spend(1));
 
         CombineIt::new(variables, &self.body, facts, symbols)
         .map(move |(origin, variables)| {
                     let mut temporary_symbols = TemporarySymbolTable::new(symbols);
+                    temporary_symbols.steps = Some(steps);
                     for e in self.expressions.iter() {
                         match e.evaluate(&variables, &mut temporary_symbols, extern_funcs) {
                             Ok(Term::Bool(true)) => {}
@@ -200,9 +204,10 @@ impl Rule {
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
         extern_funcs: &HashMap<String, ExternFunc>,
+        steps: &Steps,
     ) -> Result<bool, Execution> {
         let fact_it = facts.iterator(scope);
-        let mut it = self.apply(fact_it, origin, symbols, extern_funcs);
+        let mut it = self.apply(fact_it, origin, symbols, extern_funcs, steps);
 
         let next = it.next();
         match next {
@@ -218,8 +223,9 @@ impl Rule {
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
         extern_funcs: &HashMap<String, ExternFunc>,
+        steps: &Steps,
     ) -> Result<bool, Execution> {
-        let fact_it = facts.iterator(scope);
+        let fact_it = facts.iterator(scope).take_while(|_| steps.spend(1));
         let variables = MatchedVariables::new(self.variables_set());
         let mut found = false;
 
@@ -227,6 +233,7 @@ impl Rule {
             found = true;
 
             let mut temporary_symbols = TemporarySymbolTable::new(symbols);
+            temporary_symbols.steps = Some(steps);
             for e in self.expressions.iter() {
                 match e.evaluate(&variables, &mut temporary_symbols, extern_funcs) {
                     Ok(Term::Bool(true)) => {}
@@ -594,6 +601,8 @@ pub struct World {
     pub rules: RuleSet,
     pub iterations: u64,
     pub extern_funcs: HashMap<String, ExternFunc>,
+    /// what is left of the last run's `max_steps`, which its queries spend too
+    pub steps: Steps,
 }
 
 impl World {
@@ -621,6 +630,7 @@ impl World {
         let start = Instant::now();
         let time_limit = start + limits.max_time;
         let mut index = 0;
+        self.steps = Steps::new(limits.max_steps);
 
         let res = loop {
             let mut new_facts = FactSet::default();
@@ -628,13 +638,14 @@ impl World {
             for (scope, rules) in self.rules.inner.iter() {
                 let it = self.facts.iterator(scope);
                 for (origin, rule) in rules {
-                    for res in rule.apply(it.clone(), *origin, symbols, &self.extern_funcs) {
+                    let extern_funcs = &self.extern_funcs;
+                    for res in rule.apply(it.clone(), *origin, symbols, extern_funcs, &self.steps) {
                         match res {
                             Ok((origin, fact)) => {
                                 new_facts.insert(&origin, fact);
                             }
                             Err(e) => {
-                                return Err(Execution::Expression(e));
+                                return self.steps.check(Err(Execution::Expression(e)));
                             }
                         }
                     }
@@ -667,7 +678,7 @@ impl World {
 
         self.iterations += index;
 
-        res
+        self.steps.check(res)
     }
 
     /*pub fn query(&self, pred: Predicate) -> Vec<&Fact> {
@@ -703,18 +714,18 @@ impl World {
         let mut new_facts = FactSet::default();
         let it = self.facts.iterator(scope);
         //new_facts.extend(rule.apply(it, origin, symbols));
-        for res in rule.apply(it.clone(), origin, symbols, &self.extern_funcs) {
+        for res in rule.apply(it.clone(), origin, symbols, &self.extern_funcs, &self.steps) {
             match res {
                 Ok((origin, fact)) => {
                     new_facts.insert(&origin, fact);
                 }
                 Err(e) => {
-                    return Err(Execution::Expression(e));
+                    return self.steps.check(Err(Execution::Expression(e)));
                 }
             }
         }
 
-        Ok(new_facts)
+        self.steps.check(Ok(new_facts))
     }
 
     pub fn query_match(
@@ -724,7 +735,9 @@ impl World {
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
     ) -> Result<bool, Execution> {
-        rule.find_match(&self.facts, origin, scope, symbols, &self.extern_funcs)
+        let (facts, extern_funcs) = (&self.facts, &self.extern_funcs);
+        let found = rule.find_match(facts, origin, scope, symbols, extern_funcs, &self.steps);
+        self.steps.check(found)
     }
 
     pub fn query_match_all(
@@ -733,7 +746,9 @@ impl World {
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
     ) -> Result<bool, Execution> {
-        rule.check_match_all(&self.facts, scope, symbols, &self.extern_funcs)
+        let (facts, extern_funcs) = (&self.facts, &self.extern_funcs);
+        let all = rule.check_match_all(facts, scope, symbols, extern_funcs, &self.steps);
+        self.steps.check(all)
     }
 }
 
@@ -746,6 +761,8 @@ pub struct RunLimits {
     pub max_iterations: u64,
     /// maximum execution time
     pub max_time: Duration,
+    /// maximum evaluation [`Steps`] for one run and its queries (deterministic work)
+    pub max_steps: u64,
 }
 
 impl std::default::Default for RunLimits {
@@ -754,20 +771,52 @@ impl std::default::Default for RunLimits {
             max_facts: 1000,
             max_iterations: 100,
             max_time: Duration::from_millis(1),
+            max_steps: u64::MAX,
         }
+    }
+}
+
+/// Evaluation steps left: one per fact a rule, check or policy body examines and one
+/// per expression op, closure bodies included. Once spent, every later step fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Steps(Cell<Option<u64>>);
+
+impl Steps {
+    pub fn new(max: u64) -> Self {
+        Steps(Cell::new(Some(max)))
+    }
+
+    /// spends `n` steps: `false` once more than the budget is asked for
+    pub fn spend(&self, n: u64) -> bool {
+        self.0.set(self.0.get().and_then(|left| left.checked_sub(n)));
+        self.0.get().is_some()
+    }
+
+    /// a spent budget turns any result, partial or failed, into `TooManySteps`
+    fn check<T>(&self, result: Result<T, Execution>) -> Result<T, Execution> {
+        match self.0.get() {
+            Some(_) => result,
+            None => Err(Execution::RunLimit(error::RunLimit::TooManySteps)),
+        }
+    }
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Steps::new(u64::MAX)
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct FactSet {
-    pub(crate) inner: HashMap<Origin, HashSet<Fact>>,
+    pub(crate) inner: BTreeMap<Origin, BTreeSet<Fact>>,
 }
 
 impl FactSet {
     pub fn insert(&mut self, origin: &Origin, fact: Fact) {
         match self.inner.get_mut(origin) {
             None => {
-                let mut set = HashSet::new();
+                let mut set = BTreeSet::new();
                 set.insert(fact);
                 self.inner.insert(origin.clone(), set);
             }
@@ -840,7 +889,7 @@ impl IntoIterator for FactSet {
 
 #[derive(Clone, Debug, Default)]
 pub struct RuleSet {
-    pub inner: HashMap<TrustedOrigins, Vec<(usize, Rule)>>,
+    pub inner: BTreeMap<TrustedOrigins, Vec<(usize, Rule)>>,
 }
 
 impl RuleSet {
@@ -1811,5 +1860,67 @@ mod tests {
             println!("\t{}", syms.print_fact(fact));
         }
         assert!(res.is_empty());
+    }
+
+    /// Lane (AUD-138b): `code`'s verdict under `max_steps`, and the steps it spent.
+    fn authorize_in(code: &str, max_steps: u64) -> (Result<usize, error::Token>, u64) {
+        let limits = RunLimits {
+            max_steps,
+            max_time: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let mut authorizer = crate::builder::AuthorizerBuilder::new()
+            .code(code)
+            .unwrap()
+            .set_limits(limits)
+            .build_unauthenticated()
+            .unwrap();
+        let verdict = authorizer.authorize();
+        (verdict, max_steps - authorizer.world.steps.0.get().unwrap_or(0))
+    }
+
+    /// `code` needs exactly `steps`: accepted with that budget, refused with one less.
+    fn assert_needs(code: &str, steps: u64) {
+        let (verdict, used) = authorize_in(code, u64::MAX);
+        assert_eq!((verdict.is_ok(), used), (true, steps), "{code}");
+        assert!(authorize_in(code, steps).0.is_ok(), "{} at its budget", code);
+        let refused = authorize_in(code, steps - 1).0;
+        assert_eq!(
+            refused,
+            Err(error::Token::RunLimit(error::RunLimit::TooManySteps)),
+            "{code} one step over its budget"
+        );
+    }
+
+    #[test]
+    fn step_budget_counts_join_tuples() {
+        // A check's 3-way join over 3 facts: 3 + 9 + 27 facts examined, then 7 ops for
+        // each of the 27 complete tuples (the only match is the last), then `allow`'s op.
+        let facts = "n(0); n(1); n(2);";
+        let check = "check if n($a), n($b), n($c), $a + $b + $c == 6;";
+        assert_needs(&format!("{facts} {check} allow if true;"), 39 + 27 * 7 + 1);
+        // The same join in a rule: two passes, the second (deriving nothing new) also
+        // examining m(2) at each level (4 + 12 + 36), then the check's 4 facts and 3 ops.
+        let rule = "m($a) <- n($a), n($b), n($c), $a + $b + $c == 6;";
+        let code = format!("{facts} {rule} check if m($a), $a == 2; allow if true;");
+        assert_needs(&code, (39 + 27 * 7) + (52 + 27 * 7) + (4 + 3) + 1);
+        // ...and in a policy.
+        let policy = "allow if n($a), n($b), n($c), $a + $b + $c == 6;";
+        assert_needs(&format!("{facts} {policy}"), 39 + 27 * 7);
+    }
+
+    #[test]
+    fn step_budget_counts_nested_closures() {
+        // 3 ops per level (set, closure, all) run 1, 2 and 4 times, then 8 `true`s.
+        let all = "{0, 1}.all($x -> {0, 1}.all($y -> {0, 1}.all($z -> true)))";
+        assert_needs(&format!("check if {all}; allow if true;"), 3 + 6 + 12 + 8 + 1);
+        // `try_or` cannot swallow the spent budget: the run is still refused.
+        let code = format!("check if ({all}).try_or(true); allow if true;");
+        let (verdict, used) = authorize_in(&code, u64::MAX);
+        assert!(verdict.is_ok());
+        assert_eq!(
+            authorize_in(&code, used - 1).0,
+            Err(error::Token::RunLimit(error::RunLimit::TooManySteps))
+        );
     }
 }

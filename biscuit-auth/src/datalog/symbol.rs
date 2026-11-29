@@ -340,6 +340,8 @@ pub struct TemporarySymbolTable<'a> {
     base: &'a SymbolTable,
     offset: usize,
     symbols: Vec<String>,
+    /// the run's budget, which every expression op spends from
+    pub(crate) steps: Option<&'a super::Steps>,
 }
 
 impl<'a> TemporarySymbolTable<'a> {
@@ -350,6 +352,7 @@ impl<'a> TemporarySymbolTable<'a> {
             base,
             offset,
             symbols: vec![],
+            steps: None,
         }
     }
 

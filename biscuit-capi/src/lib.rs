@@ -180,7 +180,9 @@ pub extern "C" fn error_kind() -> ErrorKind {
                         ErrorKind::LogicNoMatchingPolicy
                     }
                     Token::RunLimit(RunLimit::TooManyFacts) => ErrorKind::TooManyFacts,
-                    Token::RunLimit(RunLimit::TooManyIterations) => ErrorKind::TooManyIterations,
+                    Token::RunLimit(RunLimit::TooManyIterations | RunLimit::TooManySteps) => {
+                        ErrorKind::TooManyIterations
+                    }
                     Token::RunLimit(RunLimit::Timeout) => ErrorKind::Timeout,
                     Token::RunLimit(RunLimit::UnexpectedQueryResult(_, _)) => {
                         ErrorKind::UnexpectedQueryResult
