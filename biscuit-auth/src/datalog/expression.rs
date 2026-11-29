@@ -8,10 +8,7 @@ use super::{MapKey, SymbolIndex, Term};
 use super::{SymbolTable, TemporarySymbolTable};
 use regex::RegexBuilder;
 use std::sync::Arc;
-use std::{
-    collections::HashMap,
-    convert::TryFrom,
-};
+use std::{collections::HashMap, convert::TryFrom};
 
 #[derive(Clone)]
 pub struct ExternFunc(
@@ -365,7 +362,18 @@ impl Binary {
                 match (symbols.get_symbol(s), symbols.get_symbol(r)) {
                     (Some(s), Some(r)) => {
                         spend(symbols, (REGEX_STEPS + s.len() + r.len()) as u64)?;
-                        let regex = RegexBuilder::new(r).size_limit(REGEX_SIZE_LIMIT).build();
+                        if !regex_admitted(r) {
+                            // Poison the shared budget: neither `try_or` nor a
+                            // non-matching reject query may swallow this refusal.
+                            if let Some(steps) = symbols.steps {
+                                steps.spend(u64::MAX);
+                            }
+                            return Err(error::Expression::TooManySteps);
+                        }
+                        let regex = RegexBuilder::new(r)
+                            .unicode(false)
+                            .size_limit(REGEX_SIZE_LIMIT)
+                            .build();
                         Ok(Term::Bool(regex.map(|re| re.is_match(s)).unwrap_or(false)))
                     }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(r)),
@@ -583,6 +591,36 @@ const REGEX_SIZE_LIMIT: usize = 1 << 16;
 /// Every `matches` spends this for the compile, plus one step per pattern and input byte.
 const REGEX_STEPS: usize = 4096;
 
+/// AUD-138c: a bounded ASCII dialect, checked before *any* regex parsing.
+/// No Unicode tables, folding, complements, wildcards or word boundaries: each
+/// class is a subset of ASCII. Repetition expansion still has the NFA size cap.
+/// This conservative lexical check can refuse equivalent escaped spellings.
+fn regex_admitted(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    if bytes.len() > 6000 || !pattern.is_ascii() {
+        return false;
+    }
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            if !byte.is_ascii_punctuation()
+                && !matches!(byte, b'a' | b'f' | b'n' | b'r' | b't' | b'v' | b'A' | b'z')
+            {
+                return false;
+            }
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'.'
+            || (byte == b'^' && i > 0 && matches!(bytes[i - 1], b'[' | b':'))
+            || (byte == b'?' && i > 0 && bytes[i - 1] == b'(' && bytes.get(i + 1) != Some(&b':'))
+        {
+            return false;
+        }
+    }
+    !escaped
+}
+
 /// Spends `n` of the run's [`super::Steps`], when it has a budget.
 fn spend(symbols: &TemporarySymbolTable, n: u64) -> Result<(), error::Expression> {
     match symbols.steps {
@@ -754,6 +792,38 @@ impl Expression {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "release measurement, run explicitly on rackdog"]
+    fn regex_admission_measure() {
+        let mut patterns = vec![
+            (
+                "RED global".to_string(),
+                format!("(?i){}", r"\p{Any}".repeat(842)),
+            ),
+            ("RED scoped".to_string(), r"(?i:\p{Any})".repeat(491)),
+            ("longest measured bound CRED".to_string(), "a".repeat(15750)),
+            ("maximum CRED envelope".to_string(), "a".repeat(16 * 1024)),
+        ];
+        for length in [1000, 2000, 4000, 6000] {
+            patterns.push((format!("full scan {length}"), "a".repeat(length)));
+        }
+        for (name, pattern) in patterns {
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let started = std::time::Instant::now();
+                std::hint::black_box(super::regex_admitted(std::hint::black_box(&pattern)));
+                times.push(started.elapsed());
+            }
+            times.sort();
+            eprintln!(
+                "CHECK {name}: bytes={} median_us={:.3} max_us={:.3}",
+                pattern.len(),
+                (times[9].as_secs_f64() + times[10].as_secs_f64()) * 0.5e6,
+                times[19].as_secs_f64() * 1e6
+            );
+        }
+    }
+
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
