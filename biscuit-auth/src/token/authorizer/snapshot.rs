@@ -23,7 +23,11 @@ use crate::{
 use crate::token::public_keys::PublicKeyData;
 
 impl super::Authorizer {
-    pub fn from_snapshot(input: schema::AuthorizerSnapshot) -> Result<Self, error::Token> {
+    /// Snapshots carry no step budget, so a restore states its `max_steps`.
+    pub fn from_snapshot(
+        input: schema::AuthorizerSnapshot,
+        max_steps: u64,
+    ) -> Result<Self, error::Token> {
         let schema::AuthorizerSnapshot {
             limits,
             execution_time,
@@ -34,7 +38,7 @@ impl super::Authorizer {
             max_facts: limits.max_facts,
             max_iterations: limits.max_iterations,
             max_time: Duration::from_nanos(limits.max_time),
-            ..Default::default()
+            max_steps,
         };
 
         let execution_time = Duration::from_nanos(execution_time);
@@ -172,16 +176,16 @@ impl super::Authorizer {
         Ok(authorizer)
     }
 
-    pub fn from_raw_snapshot(input: &[u8]) -> Result<Self, error::Token> {
+    pub fn from_raw_snapshot(input: &[u8], max_steps: u64) -> Result<Self, error::Token> {
         let snapshot = schema::AuthorizerSnapshot::decode(input).map_err(|e| {
             error::Format::DeserializationError(format!("deserialization error: {e:?}"))
         })?;
-        Self::from_snapshot(snapshot)
+        Self::from_snapshot(snapshot, max_steps)
     }
 
-    pub fn from_base64_snapshot(input: &str) -> Result<Self, error::Token> {
+    pub fn from_base64_snapshot(input: &str, max_steps: u64) -> Result<Self, error::Token> {
         let bytes = BASE64_URL_SAFE.decode(input)?;
-        Self::from_raw_snapshot(&bytes)
+        Self::from_raw_snapshot(&bytes, max_steps)
     }
 
     pub fn snapshot(&self) -> Result<schema::AuthorizerSnapshot, error::Format> {
@@ -354,7 +358,7 @@ mod tests {
             .unwrap();
         let snapshot = builder.snapshot().unwrap();
 
-        let parsed = AuthorizerBuilder::from_snapshot(snapshot).unwrap();
+        let parsed = AuthorizerBuilder::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), builder.dump_code());
         assert_eq!(parsed.limits, builder.limits);
     }
@@ -406,7 +410,7 @@ mod tests {
 
         let snapshot = authorizer_pre_run.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer_pre_run.dump_code());
         assert_eq!(parsed.limits(), authorizer_pre_run.limits());
 
@@ -415,7 +419,7 @@ mod tests {
 
         let snapshot = authorizer_post_run.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer_post_run.dump_code());
         assert_eq!(parsed.limits(), authorizer_post_run.limits());
     }
@@ -442,7 +446,7 @@ mod tests {
         let authorizer = builder.build_unauthenticated().unwrap();
         let snapshot = authorizer.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer.dump_code());
         assert_eq!(parsed.limits(), authorizer.limits());
 
@@ -450,7 +454,7 @@ mod tests {
         let _ = authorizer_post_run.run();
         let snapshot = authorizer_post_run.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer_post_run.dump_code());
         assert_eq!(parsed.limits(), authorizer_post_run.limits());
     }
@@ -476,7 +480,7 @@ mod tests {
         let authorizer = builder.build_unauthenticated().unwrap();
         let snapshot = authorizer.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer.dump_code());
         assert_eq!(parsed.limits(), authorizer.limits());
 
@@ -484,8 +488,20 @@ mod tests {
         let _ = authorizer_post_run.run();
         let snapshot = authorizer_post_run.snapshot().unwrap();
 
-        let parsed = Authorizer::from_snapshot(snapshot).unwrap();
+        let parsed = Authorizer::from_snapshot(snapshot, u64::MAX).unwrap();
         assert_eq!(parsed.dump_code(), authorizer_post_run.dump_code());
         assert_eq!(parsed.limits(), authorizer_post_run.limits());
+    }
+
+    #[test]
+    fn snapshot_restore_takes_step_budget() {
+        let builder = AuthorizerBuilder::new().code("allow if true;").unwrap();
+        let authorizer = builder.clone().build_unauthenticated().unwrap();
+        let raw = authorizer.to_base64_snapshot().unwrap();
+        let restored = Authorizer::from_base64_snapshot(&raw, 7).unwrap();
+        assert_eq!(restored.limits().max_steps, 7);
+        let raw = builder.to_base64_snapshot().unwrap();
+        let restored = AuthorizerBuilder::from_base64_snapshot(&raw, 7).unwrap();
+        assert_eq!(restored.limits().max_steps, 7);
     }
 }

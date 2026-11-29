@@ -221,7 +221,7 @@ impl Authorizer {
     fn query_inner<T: TryFrom<Fact, Error = E>, E: Into<error::Token>>(
         &mut self,
         rule: datalog::Rule,
-        _limits: AuthorizerLimits,
+        limits: AuthorizerLimits,
     ) -> Result<Vec<T>, error::Token> {
         let rule_trusted_origins = TrustedOrigins::from_scopes(
             &rule.scopes,
@@ -233,9 +233,14 @@ impl Authorizer {
             &self.public_key_to_block_id,
         );
 
-        let res = self
-            .world
-            .query_rule(rule, usize::MAX, &rule_trusted_origins, &self.symbols)?;
+        let steps = datalog::Steps::new(limits.max_steps);
+        let res = self.world.query_rule(
+            rule,
+            usize::MAX,
+            &rule_trusted_origins,
+            &self.symbols,
+            &steps,
+        )?;
 
         res.inner
             .into_iter()
@@ -316,7 +321,7 @@ impl Authorizer {
     fn query_all_inner<T: TryFrom<Fact, Error = E>, E: Into<error::Token>>(
         &mut self,
         rule: datalog::Rule,
-        _limits: AuthorizerLimits,
+        limits: AuthorizerLimits,
     ) -> Result<Vec<T>, error::Token> {
         let rule_trusted_origins = if rule.scopes.is_empty() {
             self.token_origins.clone()
@@ -332,9 +337,10 @@ impl Authorizer {
             )
         };
 
+        let steps = datalog::Steps::new(limits.max_steps);
         let res = self
             .world
-            .query_rule(rule, 0, &rule_trusted_origins, &self.symbols)?;
+            .query_rule(rule, 0, &rule_trusted_origins, &self.symbols, &steps)?;
 
         let r: HashSet<_> = res.into_iter().map(|(_, fact)| fact).collect();
 
@@ -396,6 +402,8 @@ impl Authorizer {
     }
 
     fn authorize_inner(&mut self, limits: AuthorizerLimits) -> Result<usize, error::Token> {
+        // one budget: the run's spend, then the checks and policies
+        let steps = &datalog::Steps::new(limits.max_steps.saturating_sub(self.world.steps));
         let start = Instant::now();
         let time_limit = start + limits.max_time;
 
@@ -438,16 +446,20 @@ impl Authorizer {
                         usize::MAX,
                         &rule_trusted_origins,
                         &self.symbols,
+                        steps,
                     )?,
-                    CheckKind::All => {
-                        self.world
-                            .query_match_all(query, &rule_trusted_origins, &self.symbols)?
-                    }
+                    CheckKind::All => self.world.query_match_all(
+                        query,
+                        &rule_trusted_origins,
+                        &self.symbols,
+                        steps,
+                    )?,
                     CheckKind::Reject => !self.world.query_match(
                         query,
                         usize::MAX,
                         &rule_trusted_origins,
                         &self.symbols,
+                        steps,
                     )?,
                 };
 
@@ -496,17 +508,20 @@ impl Authorizer {
                             0,
                             &rule_trusted_origins,
                             &self.symbols,
+                            steps,
                         )?,
                         CheckKind::All => self.world.query_match_all(
                             query.clone(),
                             &rule_trusted_origins,
                             &self.symbols,
+                            steps,
                         )?,
                         CheckKind::Reject => !self.world.query_match(
                             query.clone(),
                             0,
                             &rule_trusted_origins,
                             &self.symbols,
+                            steps,
                         )?,
                     };
 
@@ -546,6 +561,7 @@ impl Authorizer {
                     usize::MAX,
                     &rule_trusted_origins,
                     &self.symbols,
+                    steps,
                 )?;
 
                 let now = Instant::now();
@@ -589,17 +605,20 @@ impl Authorizer {
                                 i + 1,
                                 &rule_trusted_origins,
                                 &self.symbols,
+                                steps,
                             )?,
                             CheckKind::All => self.world.query_match_all(
                                 query.clone(),
                                 &rule_trusted_origins,
                                 &self.symbols,
+                                steps,
                             )?,
                             CheckKind::Reject => !self.world.query_match(
                                 query.clone(),
                                 i + 1,
                                 &rule_trusted_origins,
                                 &self.symbols,
+                                steps,
                             )?,
                         };
 

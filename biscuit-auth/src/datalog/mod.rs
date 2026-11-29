@@ -64,6 +64,20 @@ impl AsRef<Term> for Term {
     }
 }
 
+impl Term {
+    /// [`Steps`] a copy or comparison of this term costs: one per element and byte
+    pub fn cost(&self) -> u64 {
+        let each = |t: &Term| 1 + t.cost();
+        match self {
+            Term::Bytes(b) => b.len() as u64,
+            Term::Set(s) => s.iter().map(each).sum(),
+            Term::Array(a) => a.iter().map(each).sum(),
+            Term::Map(m) => m.values().map(each).sum(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Hash, Eq, PartialOrd, Ord)]
 pub struct Predicate {
     pub name: SymbolIndex,
@@ -76,6 +90,11 @@ impl Predicate {
             name,
             terms: terms.to_vec(),
         }
+    }
+
+    /// [`Steps`] examining or copying this predicate costs
+    fn cost(&self) -> u64 {
+        1 + self.terms.iter().map(Term::cost).sum::<u64>()
     }
 }
 
@@ -149,11 +168,11 @@ impl Rule {
     where
         IT: Iterator<Item = (&'a Origin, &'a Fact)> + Clone + 'a,
     {
-        let head = self.head.clone();
+        let head = &self.head;
         let variables = MatchedVariables::new(self.variables_set());
-        let facts = facts.take_while(move |_| steps.spend(1));
+        let facts = facts.take_while(move |(_, fact)| steps.spend(fact.predicate.cost()));
 
-        CombineIt::new(variables, &self.body, facts, symbols)
+        CombineIt::new(variables, &self.body, facts, symbols, steps)
         .map(move |(origin, variables)| {
                     let mut temporary_symbols = TemporarySymbolTable::new(symbols);
                     temporary_symbols.steps = Some(steps);
@@ -186,6 +205,7 @@ impl Rule {
                             _ => continue,
                         };
                     }
+                    steps.spend(p.cost()).then_some(())?;
 
                     origin.insert(rule_origin);
                     Some(Ok((origin, Fact { predicate: p })))
@@ -225,11 +245,13 @@ impl Rule {
         extern_funcs: &HashMap<String, ExternFunc>,
         steps: &Steps,
     ) -> Result<bool, Execution> {
-        let fact_it = facts.iterator(scope).take_while(|_| steps.spend(1));
+        let fact_it = facts
+            .iterator(scope)
+            .take_while(|(_, f)| steps.spend(f.predicate.cost()));
         let variables = MatchedVariables::new(self.variables_set());
         let mut found = false;
 
-        for (_, variables) in CombineIt::new(variables, &self.body, fact_it, symbols) {
+        for (_, variables) in CombineIt::new(variables, &self.body, fact_it, symbols, steps) {
             found = true;
 
             let mut temporary_symbols = TemporarySymbolTable::new(symbols);
@@ -339,6 +361,7 @@ pub struct CombineIt<'a, IT> {
     symbols: &'a SymbolTable,
     current_facts: Box<dyn Iterator<Item = (&'a Origin, &'a Fact)> + 'a>,
     current_it: Option<Box<dyn Iterator<Item = (Origin, HashMap<u32, Term>)> + 'a>>,
+    steps: &'a Steps,
 }
 
 impl<'a, IT> CombineIt<'a, IT>
@@ -350,16 +373,17 @@ where
         predicates: &'a [Predicate],
         facts: IT,
         symbols: &'a SymbolTable,
+        steps: &'a Steps,
     ) -> Self {
         let current_facts: Box<dyn Iterator<Item = (&'a Origin, &'a Fact)> + 'a> =
             if predicates.is_empty() {
                 Box::new(facts.clone())
             } else {
-                let p = predicates[0].clone();
+                let p = &predicates[0];
                 Box::new(
                     facts
                         .clone()
-                        .filter(move |fact| match_preds(&p, &fact.1.predicate)),
+                        .filter(move |fact| match_preds(p, &fact.1.predicate)),
                 )
             };
 
@@ -370,6 +394,7 @@ where
             symbols,
             current_facts,
             current_it: None,
+            steps,
         }
     }
 }
@@ -405,6 +430,7 @@ where
 
                 loop {
                     if let Some((current_origin, current_fact)) = self.current_facts.next() {
+                        self.steps.spend(self.variables.cost()).then_some(())?;
                         // create a new MatchedVariables in which we fix variables we could unify
                         // from our first predicate and the current fact
                         let mut vars = self.variables.clone();
@@ -426,6 +452,7 @@ where
                         }
 
                         if self.predicates.len() == 1 {
+                            self.steps.spend(vars.cost()).then_some(())?;
                             match vars.complete() {
                                 None => {
                                     //println!("variables not complete, continue");
@@ -445,6 +472,7 @@ where
                                     &self.predicates[1..],
                                     self.all_facts.clone(),
                                     self.symbols,
+                                    self.steps,
                                 )
                                 .map(move |(origin, variables)| {
                                     (origin.union(current_origin), variables)
@@ -496,6 +524,12 @@ impl MatchedVariables {
 
     pub fn is_complete(&self) -> bool {
         self.variables.values().all(|v| v.is_some())
+    }
+
+    /// [`Steps`] a copy of these bindings costs
+    fn cost(&self) -> u64 {
+        let bound = self.variables.values().flatten();
+        self.variables.len() as u64 + bound.map(Term::cost).sum::<u64>()
     }
 
     pub fn complete(&self) -> Option<HashMap<u32, Term>> {
@@ -600,9 +634,9 @@ pub struct World {
     pub facts: FactSet,
     pub rules: RuleSet,
     pub iterations: u64,
+    /// [`Steps`] the last run spent, which its checks and policies go on spending
+    pub steps: u64,
     pub extern_funcs: HashMap<String, ExternFunc>,
-    /// what is left of the last run's `max_steps`, which its queries spend too
-    pub steps: Steps,
 }
 
 impl World {
@@ -630,7 +664,7 @@ impl World {
         let start = Instant::now();
         let time_limit = start + limits.max_time;
         let mut index = 0;
-        self.steps = Steps::new(limits.max_steps);
+        let steps = &Steps::new(limits.max_steps);
 
         let res = loop {
             let mut new_facts = FactSet::default();
@@ -639,13 +673,13 @@ impl World {
                 let it = self.facts.iterator(scope);
                 for (origin, rule) in rules {
                     let extern_funcs = &self.extern_funcs;
-                    for res in rule.apply(it.clone(), *origin, symbols, extern_funcs, &self.steps) {
+                    for res in rule.apply(it.clone(), *origin, symbols, extern_funcs, steps) {
                         match res {
                             Ok((origin, fact)) => {
                                 new_facts.insert(&origin, fact);
                             }
                             Err(e) => {
-                                return self.steps.check(Err(Execution::Expression(e)));
+                                return steps.check(Err(Execution::Expression(e)));
                             }
                         }
                     }
@@ -677,8 +711,9 @@ impl World {
         };
 
         self.iterations += index;
+        self.steps = limits.max_steps - steps.0.get().unwrap_or(0);
 
-        self.steps.check(res)
+        steps.check(res)
     }
 
     /*pub fn query(&self, pred: Predicate) -> Vec<&Fact> {
@@ -710,22 +745,23 @@ impl World {
         origin: usize,
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
+        steps: &Steps,
     ) -> Result<FactSet, Execution> {
         let mut new_facts = FactSet::default();
         let it = self.facts.iterator(scope);
         //new_facts.extend(rule.apply(it, origin, symbols));
-        for res in rule.apply(it.clone(), origin, symbols, &self.extern_funcs, &self.steps) {
+        for res in rule.apply(it.clone(), origin, symbols, &self.extern_funcs, steps) {
             match res {
                 Ok((origin, fact)) => {
                     new_facts.insert(&origin, fact);
                 }
                 Err(e) => {
-                    return self.steps.check(Err(Execution::Expression(e)));
+                    return steps.check(Err(Execution::Expression(e)));
                 }
             }
         }
 
-        self.steps.check(Ok(new_facts))
+        steps.check(Ok(new_facts))
     }
 
     pub fn query_match(
@@ -734,10 +770,10 @@ impl World {
         origin: usize,
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
+        steps: &Steps,
     ) -> Result<bool, Execution> {
         let (facts, extern_funcs) = (&self.facts, &self.extern_funcs);
-        let found = rule.find_match(facts, origin, scope, symbols, extern_funcs, &self.steps);
-        self.steps.check(found)
+        steps.check(rule.find_match(facts, origin, scope, symbols, extern_funcs, steps))
     }
 
     pub fn query_match_all(
@@ -745,10 +781,10 @@ impl World {
         rule: Rule,
         scope: &TrustedOrigins,
         symbols: &SymbolTable,
+        steps: &Steps,
     ) -> Result<bool, Execution> {
         let (facts, extern_funcs) = (&self.facts, &self.extern_funcs);
-        let all = rule.check_match_all(facts, scope, symbols, extern_funcs, &self.steps);
-        self.steps.check(all)
+        steps.check(rule.check_match_all(facts, scope, symbols, extern_funcs, steps))
     }
 }
 
@@ -761,7 +797,7 @@ pub struct RunLimits {
     pub max_iterations: u64,
     /// maximum execution time
     pub max_time: Duration,
-    /// maximum evaluation [`Steps`] for one run and its queries (deterministic work)
+    /// maximum [`Steps`] for one authorize call, run or query (deterministic work)
     pub max_steps: u64,
 }
 
@@ -776,9 +812,9 @@ impl std::default::Default for RunLimits {
     }
 }
 
-/// Evaluation steps left: one per fact a rule, check or policy body examines and one
-/// per expression op, closure bodies included. Once spent, every later step fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Evaluation steps left for one call: each fact examined, partial match, derived fact and
+/// expression op costs the terms it copies ([`Term::cost`]). Once spent, every step fails.
+#[derive(Debug, PartialEq, Eq)]
 pub struct Steps(Cell<Option<u64>>);
 
 impl Steps {
@@ -798,12 +834,6 @@ impl Steps {
             Some(_) => result,
             None => Err(Execution::RunLimit(error::RunLimit::TooManySteps)),
         }
-    }
-}
-
-impl Default for Steps {
-    fn default() -> Self {
-        Steps::new(u64::MAX)
     }
 }
 
@@ -1105,7 +1135,8 @@ mod tests {
 
         println!("symbols: {syms:?}");
         println!("testing r1: {}", syms.print_rule(&r1));
-        let query_rule_result = w.query_rule(r1, 0, &[0].iter().collect(), &syms);
+        let query_rule_result =
+            w.query_rule(r1, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX));
         println!("grandparents query_rules: {query_rule_result:?}");
         println!("current facts: {:?}", w.facts);
 
@@ -1150,6 +1181,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1168,6 +1200,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
         );
         println!(
@@ -1184,6 +1217,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
         );
         w.add_fact(&[0].iter().collect(), fact(parent, &[&c, &e]));
@@ -1201,6 +1235,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
         println!("grandparents after inserting parent(C, E): {res:?}");
@@ -1276,6 +1311,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1325,6 +1361,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1411,6 +1448,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap()
             .iter_all()
@@ -1491,7 +1529,9 @@ mod tests {
         );
 
         println!("testing r1: {}", syms.print_rule(&r1));
-        let res = w.query_rule(r1, 0, &[0].iter().collect(), &syms).unwrap();
+        let res = w
+            .query_rule(r1, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX))
+            .unwrap();
         for (_, fact) in res.iter_all() {
             println!("\t{}", syms.print_fact(fact));
         }
@@ -1529,7 +1569,9 @@ mod tests {
         );
 
         println!("testing r2: {}", syms.print_rule(&r2));
-        let res = w.query_rule(r2, 0, &[0].iter().collect(), &syms).unwrap();
+        let res = w
+            .query_rule(r2, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX))
+            .unwrap();
         for (_, fact) in res.iter_all() {
             println!("\t{}", syms.print_fact(fact));
         }
@@ -1592,6 +1634,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1643,6 +1686,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1688,6 +1732,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1733,6 +1778,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1756,6 +1802,7 @@ mod tests {
                 0,
                 &[0].iter().collect(),
                 &syms,
+                &Steps::new(u64::MAX),
             )
             .unwrap();
 
@@ -1798,7 +1845,9 @@ mod tests {
 
         println!("world:\n{}\n", syms.print_world(&w));
         println!("\ntesting r1: {}\n", syms.print_rule(&r1));
-        let res = w.query_rule(r1, 0, &[0].iter().collect(), &syms).unwrap();
+        let res = w
+            .query_rule(r1, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX))
+            .unwrap();
         for (_, fact) in res.iter_all() {
             println!("\t{}", syms.print_fact(fact));
         }
@@ -1837,7 +1886,9 @@ mod tests {
         );
         println!("world:\n{}\n", syms.print_world(&w));
         println!("\ntesting r1: {}\n", syms.print_rule(&r1));
-        let res = w.query_rule(r1, 0, &[0].iter().collect(), &syms).unwrap();
+        let res = w
+            .query_rule(r1, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX))
+            .unwrap();
 
         println!("generated facts:");
         for (_, fact) in res.iter_all() {
@@ -1853,7 +1904,9 @@ mod tests {
         let r2 = rule(check, &[&read], &[pred(operation, &[&read])]);
         println!("world:\n{}\n", syms.print_world(&w));
         println!("\ntesting r2: {}\n", syms.print_rule(&r2));
-        let res = w.query_rule(r2, 0, &[0].iter().collect(), &syms).unwrap();
+        let res = w
+            .query_rule(r2, 0, &[0].iter().collect(), &syms, &Steps::new(u64::MAX))
+            .unwrap();
 
         println!("generated facts:");
         for (_, fact) in res.iter_all() {
@@ -1862,65 +1915,139 @@ mod tests {
         assert!(res.is_empty());
     }
 
-    /// Lane (AUD-138b): `code`'s verdict under `max_steps`, and the steps it spent.
-    fn authorize_in(code: &str, max_steps: u64) -> (Result<usize, error::Token>, u64) {
+    /// Lane (AUD-138b): `code`'s verdict under `max_steps`.
+    fn authorize_in(code: &str, max_steps: u64) -> Result<usize, error::Token> {
         let limits = RunLimits {
             max_steps,
             max_time: Duration::from_secs(600),
             ..Default::default()
         };
-        let mut authorizer = crate::builder::AuthorizerBuilder::new()
+        crate::builder::AuthorizerBuilder::new()
             .code(code)
             .unwrap()
             .set_limits(limits)
             .build_unauthenticated()
-            .unwrap();
-        let verdict = authorizer.authorize();
-        (verdict, max_steps - authorizer.world.steps.0.get().unwrap_or(0))
+            .unwrap()
+            .authorize()
     }
+
+    const TOO_MANY_STEPS: Result<usize, error::Token> =
+        Err(error::Token::RunLimit(error::RunLimit::TooManySteps));
 
     /// `code` needs exactly `steps`: accepted with that budget, refused with one less.
     fn assert_needs(code: &str, steps: u64) {
-        let (verdict, used) = authorize_in(code, u64::MAX);
-        assert_eq!((verdict.is_ok(), used), (true, steps), "{code}");
-        assert!(authorize_in(code, steps).0.is_ok(), "{} at its budget", code);
-        let refused = authorize_in(code, steps - 1).0;
-        assert_eq!(
-            refused,
-            Err(error::Token::RunLimit(error::RunLimit::TooManySteps)),
-            "{code} one step over its budget"
-        );
+        assert!(authorize_in(code, steps).is_ok(), "{} at its budget", code);
+        let refused = authorize_in(code, steps - 1);
+        assert_eq!(refused, TOO_MANY_STEPS, "{code} one step over its budget");
     }
 
     #[test]
-    fn step_budget_counts_join_tuples() {
-        // A check's 3-way join over 3 facts: 3 + 9 + 27 facts examined, then 7 ops for
-        // each of the 27 complete tuples (the only match is the last), then `allow`'s op.
+    fn step_budget_counts_facts_examined() {
+        // A check's 3-way join over 3 facts: 3 + 9 + 27 facts examined; each match
+        // copies the 3 bindings, and again at the last level (`complete()`): 3 × 3 +
+        // 9 × 3 + 27 × 6; then 7 ops for each of the 27 tuples (the only match is the
+        // last). Each check or policy match builds its `query()` head (1), and
+        // `allow if true` is that plus its op (2).
         let facts = "n(0); n(1); n(2);";
         let check = "check if n($a), n($b), n($c), $a + $b + $c == 6;";
-        assert_needs(&format!("{facts} {check} allow if true;"), 39 + 27 * 7 + 1);
-        // The same join in a rule: two passes, the second (deriving nothing new) also
-        // examining m(2) at each level (4 + 12 + 36), then the check's 4 facts and 3 ops.
+        let join = 39 + (9 + 27 + 162) + 27 * 7;
+        assert_needs(&format!("{facts} {check} allow if true;"), join + 1 + 2);
+        // The same join in a rule: two passes, each deriving m(2) (1), the second also
+        // examining m(2) at each level (4 + 12 + 36), then the check's 4 facts, its one
+        // match's 1 binding copied twice, 3 ops and its head.
         let rule = "m($a) <- n($a), n($b), n($c), $a + $b + $c == 6;";
         let code = format!("{facts} {rule} check if m($a), $a == 2; allow if true;");
-        assert_needs(&code, (39 + 27 * 7) + (52 + 27 * 7) + (4 + 3) + 1);
+        assert_needs(&code, (join + 1) + (join + 13 + 1) + (4 + 2 + 3 + 1) + 2);
         // ...and in a policy.
         let policy = "allow if n($a), n($b), n($c), $a + $b + $c == 6;";
-        assert_needs(&format!("{facts} {policy}"), 39 + 27 * 7);
+        assert_needs(&format!("{facts} {policy}"), join + 1);
+    }
+
+    #[test]
+    fn step_budget_weights_copies() {
+        // A 100-element set costs its elements wherever it is examined or copied: the
+        // fact at each level (101), the bindings each level copies (2, then 2 + 100),
+        // `complete()` (2 + 200), `$a == $b`'s pushes (101 each) and comparison (201),
+        // the check's head (1), then `allow if true` (2).
+        let set = (0..100).map(|n| n.to_string()).collect::<Vec<_>>();
+        let facts = format!("n({{{}}});", set.join(", "));
+        let code = format!("{facts} check if n($a), n($b), $a == $b; allow if true;");
+        assert_needs(&code, 101 + 2 + 101 + 102 + 202 + 101 + 101 + 201 + 1 + 2);
+        // A rule copies its head too: each pass examines its facts (101 each), copies
+        // the empty binding (1), then completes it (101) and its head m(...) (101); the
+        // check examines n's and m's sets, copies and completes m's binding, and builds
+        // its head.
+        let code = format!("{facts} m($a) <- n($a); check if m($a); allow if true;");
+        let pass = |facts: u64| facts * 101 + 1 + 101 + 101;
+        assert_needs(&code, pass(1) + pass(2) + (2 * 101 + 1 + 101 + 1) + 2);
     }
 
     #[test]
     fn step_budget_counts_nested_closures() {
-        // 3 ops per level (set, closure, all) run 1, 2 and 4 times, then 8 `true`s.
+        // Per level: the set's push (3), the closure (1), and `all` (1 + 2 for the set it
+        // copies + 1 per binding it copies), run 1, 2 and 4 times; then 8 `true`s, the
+        // check's head (1) and `allow if true` (2).
         let all = "{0, 1}.all($x -> {0, 1}.all($y -> {0, 1}.all($z -> true)))";
-        assert_needs(&format!("check if {all}; allow if true;"), 3 + 6 + 12 + 8 + 1);
-        // `try_or` cannot swallow the spent budget: the run is still refused.
-        let code = format!("check if ({all}).try_or(true); allow if true;");
-        let (verdict, used) = authorize_in(&code, u64::MAX);
-        assert!(verdict.is_ok());
-        assert_eq!(
-            authorize_in(&code, used - 1).0,
-            Err(error::Token::RunLimit(error::RunLimit::TooManySteps))
-        );
+        let levels = 7 + 2 * 8 + 4 * 9 + 8;
+        assert_needs(&format!("check if {all}; allow if true;"), levels + 1 + 2);
+    }
+
+    #[test]
+    fn step_budget_leaves_a_regex_program_to_its_size_limit() {
+        // 21 pattern bytes that compile to 100,000 states: the size limit makes the
+        // match false, where the program alone costs seconds of CPU per call.
+        let code = r#"check if "aaa".matches("(?:a{0,1000}){0,100}a") == false;"#;
+        assert!(authorize_in(&format!("{code} allow if true;"), 10_000).is_ok());
+    }
+
+    #[test]
+    fn step_budget_is_never_swallowed() {
+        // `try_or` turns the budget spent inside its closure into its fallback, `true`,
+        // and this policy would allow: the spent budget refuses the call instead, at
+        // every budget short of the whole closure (closure, fallback and `try_or` ops
+        // first, the policy's head last).
+        let all = "{0, 1}.all($x -> {0, 1}.all($y -> {0, 1}.all($z -> true)))";
+        let code = format!("allow if {all}.try_or(true);");
+        let levels = 7 + 2 * 8 + 4 * 9 + 8;
+        assert_needs(&code, 3 + levels + 1);
+        assert_eq!(authorize_in(&code, 3 + 7), TOO_MANY_STEPS);
+    }
+
+    #[test]
+    fn step_budget_refuses_a_truncated_check() {
+        // An appended block's checks run after the policies: a `reject if` whose join
+        // the budget cuts short matches nothing, and only the spent budget refuses.
+        let root = crate::PrivateKey::new();
+        let reject = "reject if n($a), n($b), n($c), $a + $b + $c == 6;";
+        let block = crate::builder::BlockBuilder::new().code(reject).unwrap();
+        let token = crate::Biscuit::builder().code("n(0); n(1); n(2);").unwrap();
+        let token = token.build(&root).unwrap().append(block).unwrap();
+        let authorize = |max_steps| {
+            let limits = RunLimits {
+                max_steps,
+                max_time: Duration::from_secs(600),
+                ..Default::default()
+            };
+            let authorizer = crate::builder::AuthorizerBuilder::new().code("allow if true;");
+            let mut authorizer = authorizer
+                .unwrap()
+                .set_limits(limits)
+                .build(&token)
+                .unwrap();
+            authorizer.authorize()
+        };
+        assert!(matches!(
+            authorize(u64::MAX),
+            Err(error::Token::FailedLogic(_))
+        ));
+        assert_eq!(authorize(100), TOO_MANY_STEPS);
+    }
+
+    #[test]
+    fn step_budget_is_per_call() {
+        // The budget lives in each call, so World and Authorizer stay Sync.
+        fn sync<T: Sync>() {}
+        sync::<World>();
+        sync::<crate::Authorizer>();
     }
 }

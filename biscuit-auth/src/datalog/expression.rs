@@ -181,7 +181,7 @@ impl Binary {
     fn evaluate_with_closure(
         &self,
         left: Term,
-        right: Vec<Op>,
+        right: &[Op],
         params: &[u32],
         values: &mut HashMap<u32, Term>,
         symbols: &mut TemporarySymbolTable,
@@ -190,8 +190,7 @@ impl Binary {
         match (self, left, params) {
             // try
             (Binary::TryOr, fallback, []) => {
-                let e = Expression { ops: right.clone() };
-                match e.evaluate(values, symbols, extern_func) {
+                match Expression::evaluate_ops(right, values, symbols, extern_func) {
                     Ok(v) => Ok(v),
                     Err(_) => Ok(fallback),
                 }
@@ -199,21 +198,18 @@ impl Binary {
             // boolean
             (Binary::LazyOr, Term::Bool(true), []) => Ok(Term::Bool(true)),
             (Binary::LazyOr, Term::Bool(false), []) => {
-                let e = Expression { ops: right.clone() };
-                e.evaluate(values, symbols, extern_func)
+                Expression::evaluate_ops(right, values, symbols, extern_func)
             }
             (Binary::LazyAnd, Term::Bool(false), []) => Ok(Term::Bool(false)),
             (Binary::LazyAnd, Term::Bool(true), []) => {
-                let e = Expression { ops: right.clone() };
-                e.evaluate(values, symbols, extern_func)
+                Expression::evaluate_ops(right, values, symbols, extern_func)
             }
 
             // set
             (Binary::All, Term::Set(set_values), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in set_values.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -224,10 +220,9 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Set(set_values), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in set_values.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -240,10 +235,9 @@ impl Binary {
 
             // array
             (Binary::All, Term::Array(array), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in array.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -254,10 +248,9 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Array(array), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in array.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -270,14 +263,13 @@ impl Binary {
 
             //map
             (Binary::All, Term::Map(map), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for (key, value) in map.iter() {
                     let key = match key {
                         MapKey::Integer(i) => Term::Integer(*i),
                         MapKey::Str(i) => Term::Str(*i),
                     };
                     values.insert(*param, Term::Array(vec![key, value.clone()]));
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -288,14 +280,13 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Map(map), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for (key, value) in map.iter() {
                     let key = match key {
                         MapKey::Integer(i) => Term::Integer(*i),
                         MapKey::Str(i) => Term::Str(*i),
                     };
                     values.insert(*param, Term::Array(vec![key, value.clone()]));
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -352,14 +343,20 @@ impl Binary {
             // string
             (Binary::Prefix, Term::Str(s), Term::Str(pref)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(pref)) {
-                    (Some(s), Some(pref)) => Ok(Term::Bool(s.starts_with(pref))),
+                    (Some(s), Some(pref)) => {
+                        spend(symbols, (s.len() + pref.len()) as u64)?;
+                        Ok(Term::Bool(s.starts_with(pref)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(pref)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
             }
             (Binary::Suffix, Term::Str(s), Term::Str(suff)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(suff)) {
-                    (Some(s), Some(suff)) => Ok(Term::Bool(s.ends_with(suff))),
+                    (Some(s), Some(suff)) => {
+                        spend(symbols, (s.len() + suff.len()) as u64)?;
+                        Ok(Term::Bool(s.ends_with(suff)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(suff)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
@@ -367,7 +364,7 @@ impl Binary {
             (Binary::Regex, Term::Str(s), Term::Str(r)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(r)) {
                     (Some(s), Some(r)) => {
-                        spend(symbols, REGEX_STEPS + s.len() + r.len())?;
+                        spend(symbols, (REGEX_STEPS + s.len() + r.len()) as u64)?;
                         let regex = RegexBuilder::new(r).size_limit(REGEX_SIZE_LIMIT).build();
                         Ok(Term::Bool(regex.map(|re| re.is_match(s)).unwrap_or(false)))
                     }
@@ -377,7 +374,10 @@ impl Binary {
             }
             (Binary::Contains, Term::Str(s), Term::Str(pattern)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(pattern)) {
-                    (Some(s), Some(pattern)) => Ok(Term::Bool(s.contains(pattern))),
+                    (Some(s), Some(pattern)) => {
+                        spend(symbols, (s.len() + pattern.len()) as u64)?;
+                        Ok(Term::Bool(s.contains(pattern)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(pattern)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
@@ -385,7 +385,7 @@ impl Binary {
             (Binary::Add, Term::Str(s1), Term::Str(s2)) => {
                 match (symbols.get_symbol(s1), symbols.get_symbol(s2)) {
                     (Some(s1), Some(s2)) => {
-                        spend(symbols, s1.len() + s2.len())?;
+                        spend(symbols, (s1.len() + s2.len()) as u64)?;
                         let s = format!("{s1}{s2}");
                         let sym = symbols.insert(&s);
                         Ok(Term::Str(sym))
@@ -577,22 +577,23 @@ impl Binary {
     }
 }
 
-/// A pattern compiling past this is false, like an invalid one, and every `matches`
-/// spends [`REGEX_STEPS`] for the compile, plus one step per pattern and input byte.
+/// A pattern compiling past this is false, like an invalid one. Steps cannot see a
+/// program's size: 21 bytes of counted repetition compile to 100,000 states.
 const REGEX_SIZE_LIMIT: usize = 1 << 16;
+/// Every `matches` spends this for the compile, plus one step per pattern and input byte.
 const REGEX_STEPS: usize = 4096;
 
 /// Spends `n` of the run's [`super::Steps`], when it has a budget.
-fn spend(symbols: &TemporarySymbolTable, n: usize) -> Result<(), error::Expression> {
+fn spend(symbols: &TemporarySymbolTable, n: u64) -> Result<(), error::Expression> {
     match symbols.steps {
-        Some(steps) if !steps.spend(n as u64) => Err(error::Expression::TooManySteps),
+        Some(steps) if !steps.spend(n) => Err(error::Expression::TooManySteps),
         _ => Ok(()),
     }
 }
 
 #[derive(Clone, Debug)]
-enum StackElem {
-    Closure(Vec<u32>, Vec<Op>),
+enum StackElem<'a> {
+    Closure(&'a [u32], &'a [Op]),
     Term(Term),
 }
 
@@ -603,20 +604,37 @@ impl Expression {
         symbols: &mut TemporarySymbolTable,
         extern_funcs: &HashMap<String, ExternFunc>,
     ) -> Result<Term, error::Expression> {
-        let mut stack: Vec<StackElem> = Vec::new();
+        Self::evaluate_ops(&self.ops, values, symbols, extern_funcs)
+    }
 
-        for op in self.ops.iter() {
+    /// Each op spends 1, plus [`Term::cost`] of the terms it copies or compares.
+    fn evaluate_ops(
+        ops: &[Op],
+        values: &HashMap<u32, Term>,
+        symbols: &mut TemporarySymbolTable,
+        extern_funcs: &HashMap<String, ExternFunc>,
+    ) -> Result<Term, error::Expression> {
+        let mut stack: Vec<StackElem> = Vec::new();
+        let copies = |left: &Term| values.values().map(|v| 1 + v.cost()).sum::<u64>() + left.cost();
+
+        for op in ops.iter() {
             spend(symbols, 1)?;
 
             match op {
                 Op::Value(Term::Variable(i)) => match values.get(i) {
-                    Some(term) => stack.push(StackElem::Term(term.clone())),
+                    Some(term) => {
+                        spend(symbols, term.cost())?;
+                        stack.push(StackElem::Term(term.clone()))
+                    }
                     None => {
                         //println!("unknown variable {}", i);
                         return Err(error::Expression::UnknownVariable(*i));
                     }
                 },
-                Op::Value(term) => stack.push(StackElem::Term(term.clone())),
+                Op::Value(term) => {
+                    spend(symbols, term.cost())?;
+                    stack.push(StackElem::Term(term.clone()))
+                }
                 Op::Unary(unary) => {
                     match stack.pop() {
                         Some(StackElem::Term(term)) => stack.push(StackElem::Term(
@@ -628,13 +646,11 @@ impl Expression {
                     }
                 }
                 Op::Binary(binary) => match (stack.pop(), stack.pop()) {
-                    (Some(StackElem::Term(right_term)), Some(StackElem::Term(left_term))) => stack
-                        .push(StackElem::Term(binary.evaluate(
-                            left_term,
-                            right_term,
-                            symbols,
-                            extern_funcs,
-                        )?)),
+                    (Some(StackElem::Term(right_term)), Some(StackElem::Term(left_term))) => {
+                        spend(symbols, left_term.cost() + right_term.cost())?;
+                        let result = binary.evaluate(left_term, right_term, symbols, extern_funcs);
+                        stack.push(StackElem::Term(result?))
+                    }
                     (
                         Some(StackElem::Closure(params, right_ops)),
                         Some(StackElem::Term(left_term)),
@@ -642,11 +658,12 @@ impl Expression {
                         if params.iter().any(|p| values.contains_key(p)) {
                             return Err(error::Expression::ShadowedVariable);
                         }
+                        spend(symbols, copies(&left_term))?;
                         let mut values = values.clone();
                         stack.push(StackElem::Term(binary.evaluate_with_closure(
                             left_term,
                             right_ops,
-                            &params,
+                            params,
                             &mut values,
                             symbols,
                             extern_funcs,
@@ -659,11 +676,12 @@ impl Expression {
                         if params.iter().any(|p| values.contains_key(p)) {
                             return Err(error::Expression::ShadowedVariable);
                         }
+                        spend(symbols, copies(&right_term))?;
                         let mut values = values.clone();
                         stack.push(StackElem::Term(binary.evaluate_with_closure(
                             right_term,
                             left_ops,
-                            &params,
+                            params,
                             &mut values,
                             symbols,
                             extern_funcs,
@@ -675,7 +693,7 @@ impl Expression {
                     }
                 },
                 Op::Closure(params, ops) => {
-                    stack.push(StackElem::Closure(params.clone(), ops.clone()));
+                    stack.push(StackElem::Closure(params, ops));
                 }
             }
         }
