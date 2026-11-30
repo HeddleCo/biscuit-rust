@@ -181,6 +181,7 @@ pub extern "C" fn error_kind() -> ErrorKind {
                     }
                     Token::RunLimit(RunLimit::TooManyFacts) => ErrorKind::TooManyFacts,
                     Token::RunLimit(RunLimit::TooManyIterations) => ErrorKind::TooManyIterations,
+                    Token::RunLimit(RunLimit::TooManySteps) => ErrorKind::Execution,
                     Token::RunLimit(RunLimit::Timeout) => ErrorKind::Timeout,
                     Token::RunLimit(RunLimit::UnexpectedQueryResult(_, _)) => {
                         ErrorKind::UnexpectedQueryResult

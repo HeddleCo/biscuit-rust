@@ -292,6 +292,8 @@ pub enum Expression {
     UndefinedExtern(String),
     #[error("Error while evaluating extern func {0}: {1}")]
     ExternEvalError(String, String),
+    #[error("too many evaluation steps")]
+    TooManySteps,
 }
 
 /// runtime limits errors
@@ -304,6 +306,8 @@ pub enum RunLimit {
     TooManyIterations,
     #[error("spent too much time verifying")]
     Timeout,
+    #[error("too many evaluation steps")]
+    TooManySteps,
     #[error("Unexpected query results, expected {0} got {1}")]
     UnexpectedQueryResult(usize, usize),
 }

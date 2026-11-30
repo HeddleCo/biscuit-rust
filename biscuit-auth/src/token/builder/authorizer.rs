@@ -553,7 +553,11 @@ impl AuthorizerExt for AuthorizerBuilder {
 }
 
 impl AuthorizerBuilder {
-    pub fn from_snapshot(input: schema::AuthorizerSnapshot) -> Result<Self, error::Token> {
+    /// Snapshots carry no step budget, so a restore states its `max_steps`.
+    pub fn from_snapshot(
+        input: schema::AuthorizerSnapshot,
+        max_steps: u64,
+    ) -> Result<Self, error::Token> {
         let schema::AuthorizerSnapshot {
             limits,
             execution_time,
@@ -564,6 +568,7 @@ impl AuthorizerBuilder {
             max_facts: limits.max_facts,
             max_iterations: limits.max_iterations,
             max_time: Duration::from_nanos(limits.max_time),
+            max_steps,
         };
 
         let version = world.version.unwrap_or(0);
@@ -633,16 +638,16 @@ impl AuthorizerBuilder {
         Ok(authorizer)
     }
 
-    pub fn from_raw_snapshot(input: &[u8]) -> Result<Self, error::Token> {
+    pub fn from_raw_snapshot(input: &[u8], max_steps: u64) -> Result<Self, error::Token> {
         let snapshot = schema::AuthorizerSnapshot::decode(input).map_err(|e| {
             error::Format::DeserializationError(format!("deserialization error: {e:?}"))
         })?;
-        Self::from_snapshot(snapshot)
+        Self::from_snapshot(snapshot, max_steps)
     }
 
-    pub fn from_base64_snapshot(input: &str) -> Result<Self, error::Token> {
+    pub fn from_base64_snapshot(input: &str, max_steps: u64) -> Result<Self, error::Token> {
         let bytes = BASE64_URL_SAFE.decode(input)?;
-        Self::from_raw_snapshot(&bytes)
+        Self::from_raw_snapshot(&bytes, max_steps)
     }
 
     pub fn snapshot(&self) -> Result<schema::AuthorizerSnapshot, error::Format> {

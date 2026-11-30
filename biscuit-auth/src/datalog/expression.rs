@@ -6,12 +6,9 @@ use crate::{builder, error};
 
 use super::{MapKey, SymbolIndex, Term};
 use super::{SymbolTable, TemporarySymbolTable};
-use regex::Regex;
+use regex::RegexBuilder;
 use std::sync::Arc;
-use std::{
-    collections::HashMap,
-    convert::TryFrom,
-};
+use std::{collections::HashMap, convert::TryFrom};
 
 #[derive(Clone)]
 pub struct ExternFunc(
@@ -181,7 +178,7 @@ impl Binary {
     fn evaluate_with_closure(
         &self,
         left: Term,
-        right: Vec<Op>,
+        right: &[Op],
         params: &[u32],
         values: &mut HashMap<u32, Term>,
         symbols: &mut TemporarySymbolTable,
@@ -190,8 +187,7 @@ impl Binary {
         match (self, left, params) {
             // try
             (Binary::TryOr, fallback, []) => {
-                let e = Expression { ops: right.clone() };
-                match e.evaluate(values, symbols, extern_func) {
+                match Expression::evaluate_ops(right, values, symbols, extern_func) {
                     Ok(v) => Ok(v),
                     Err(_) => Ok(fallback),
                 }
@@ -199,21 +195,18 @@ impl Binary {
             // boolean
             (Binary::LazyOr, Term::Bool(true), []) => Ok(Term::Bool(true)),
             (Binary::LazyOr, Term::Bool(false), []) => {
-                let e = Expression { ops: right.clone() };
-                e.evaluate(values, symbols, extern_func)
+                Expression::evaluate_ops(right, values, symbols, extern_func)
             }
             (Binary::LazyAnd, Term::Bool(false), []) => Ok(Term::Bool(false)),
             (Binary::LazyAnd, Term::Bool(true), []) => {
-                let e = Expression { ops: right.clone() };
-                e.evaluate(values, symbols, extern_func)
+                Expression::evaluate_ops(right, values, symbols, extern_func)
             }
 
             // set
             (Binary::All, Term::Set(set_values), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in set_values.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -224,10 +217,9 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Set(set_values), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in set_values.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -240,10 +232,9 @@ impl Binary {
 
             // array
             (Binary::All, Term::Array(array), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in array.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -254,10 +245,9 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Array(array), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for value in array.iter() {
                     values.insert(*param, value.clone());
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -270,14 +260,13 @@ impl Binary {
 
             //map
             (Binary::All, Term::Map(map), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for (key, value) in map.iter() {
                     let key = match key {
                         MapKey::Integer(i) => Term::Integer(*i),
                         MapKey::Str(i) => Term::Str(*i),
                     };
                     values.insert(*param, Term::Array(vec![key, value.clone()]));
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(true) => {}
@@ -288,14 +277,13 @@ impl Binary {
                 Ok(Term::Bool(true))
             }
             (Binary::Any, Term::Map(map), [param]) => {
-                let e = Expression { ops: right.clone() };
                 for (key, value) in map.iter() {
                     let key = match key {
                         MapKey::Integer(i) => Term::Integer(*i),
                         MapKey::Str(i) => Term::Str(*i),
                     };
                     values.insert(*param, Term::Array(vec![key, value.clone()]));
-                    let result = e.evaluate(values, symbols, extern_func);
+                    let result = Expression::evaluate_ops(right, values, symbols, extern_func);
                     values.remove(param);
                     match result? {
                         Term::Bool(false) => {}
@@ -352,30 +340,52 @@ impl Binary {
             // string
             (Binary::Prefix, Term::Str(s), Term::Str(pref)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(pref)) {
-                    (Some(s), Some(pref)) => Ok(Term::Bool(s.starts_with(pref))),
+                    (Some(s), Some(pref)) => {
+                        spend(symbols, (s.len() + pref.len()) as u64)?;
+                        Ok(Term::Bool(s.starts_with(pref)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(pref)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
             }
             (Binary::Suffix, Term::Str(s), Term::Str(suff)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(suff)) {
-                    (Some(s), Some(suff)) => Ok(Term::Bool(s.ends_with(suff))),
+                    (Some(s), Some(suff)) => {
+                        spend(symbols, (s.len() + suff.len()) as u64)?;
+                        Ok(Term::Bool(s.ends_with(suff)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(suff)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
             }
             (Binary::Regex, Term::Str(s), Term::Str(r)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(r)) {
-                    (Some(s), Some(r)) => Ok(Term::Bool(
-                        Regex::new(r).map(|re| re.is_match(s)).unwrap_or(false),
-                    )),
+                    (Some(s), Some(r)) => {
+                        spend(symbols, (REGEX_STEPS + s.len() + r.len()) as u64)?;
+                        if !regex_admitted(r) {
+                            // Poison the shared budget: neither `try_or` nor a
+                            // non-matching reject query may swallow this refusal.
+                            if let Some(steps) = symbols.steps {
+                                steps.spend(u64::MAX);
+                            }
+                            return Err(error::Expression::TooManySteps);
+                        }
+                        let regex = RegexBuilder::new(r)
+                            .unicode(false)
+                            .size_limit(REGEX_SIZE_LIMIT)
+                            .build();
+                        Ok(Term::Bool(regex.map(|re| re.is_match(s)).unwrap_or(false)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(r)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
             }
             (Binary::Contains, Term::Str(s), Term::Str(pattern)) => {
                 match (symbols.get_symbol(s), symbols.get_symbol(pattern)) {
-                    (Some(s), Some(pattern)) => Ok(Term::Bool(s.contains(pattern))),
+                    (Some(s), Some(pattern)) => {
+                        spend(symbols, (s.len() + pattern.len()) as u64)?;
+                        Ok(Term::Bool(s.contains(pattern)))
+                    }
                     (Some(_), None) => Err(error::Expression::UnknownSymbol(pattern)),
                     _ => Err(error::Expression::UnknownSymbol(s)),
                 }
@@ -383,6 +393,7 @@ impl Binary {
             (Binary::Add, Term::Str(s1), Term::Str(s2)) => {
                 match (symbols.get_symbol(s1), symbols.get_symbol(s2)) {
                     (Some(s1), Some(s2)) => {
+                        spend(symbols, (s1.len() + s2.len()) as u64)?;
                         let s = format!("{s1}{s2}");
                         let sym = symbols.insert(&s);
                         Ok(Term::Str(sym))
@@ -574,9 +585,53 @@ impl Binary {
     }
 }
 
+/// A pattern compiling past this is false, like an invalid one. Steps cannot see a
+/// program's size: 21 bytes of counted repetition compile to 100,000 states.
+const REGEX_SIZE_LIMIT: usize = 1 << 16;
+/// Every `matches` spends this for the compile, plus one step per pattern and input byte.
+const REGEX_STEPS: usize = 4096;
+
+/// AUD-138c: a bounded ASCII dialect, checked before *any* regex parsing.
+/// No Unicode tables, folding, complements, wildcards or word boundaries: each
+/// class is a subset of ASCII. Repetition expansion still has the NFA size cap.
+/// This conservative lexical check can refuse equivalent escaped spellings.
+fn regex_admitted(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    if bytes.len() > 6000 || !pattern.is_ascii() {
+        return false;
+    }
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            if !byte.is_ascii_punctuation()
+                && !matches!(byte, b'a' | b'f' | b'n' | b'r' | b't' | b'v' | b'A' | b'z')
+            {
+                return false;
+            }
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'.'
+            || (byte == b'^' && i > 0 && matches!(bytes[i - 1], b'[' | b':'))
+            || (byte == b'?' && i > 0 && bytes[i - 1] == b'(' && bytes.get(i + 1) != Some(&b':'))
+        {
+            return false;
+        }
+    }
+    !escaped
+}
+
+/// Spends `n` of the run's [`super::Steps`], when it has a budget.
+fn spend(symbols: &TemporarySymbolTable, n: u64) -> Result<(), error::Expression> {
+    match symbols.steps {
+        Some(steps) if !steps.spend(n) => Err(error::Expression::TooManySteps),
+        _ => Ok(()),
+    }
+}
+
 #[derive(Clone, Debug)]
-enum StackElem {
-    Closure(Vec<u32>, Vec<Op>),
+enum StackElem<'a> {
+    Closure(&'a [u32], &'a [Op]),
     Term(Term),
 }
 
@@ -587,20 +642,37 @@ impl Expression {
         symbols: &mut TemporarySymbolTable,
         extern_funcs: &HashMap<String, ExternFunc>,
     ) -> Result<Term, error::Expression> {
-        let mut stack: Vec<StackElem> = Vec::new();
+        Self::evaluate_ops(&self.ops, values, symbols, extern_funcs)
+    }
 
-        for op in self.ops.iter() {
-            // println!("op: {:?}\t| stack: {:?}", op, stack);
+    /// Each op spends 1, plus [`Term::cost`] of the terms it copies or compares.
+    fn evaluate_ops(
+        ops: &[Op],
+        values: &HashMap<u32, Term>,
+        symbols: &mut TemporarySymbolTable,
+        extern_funcs: &HashMap<String, ExternFunc>,
+    ) -> Result<Term, error::Expression> {
+        let mut stack: Vec<StackElem> = Vec::new();
+        let copies = |left: &Term| values.values().map(|v| 1 + v.cost()).sum::<u64>() + left.cost();
+
+        for op in ops.iter() {
+            spend(symbols, 1)?;
 
             match op {
                 Op::Value(Term::Variable(i)) => match values.get(i) {
-                    Some(term) => stack.push(StackElem::Term(term.clone())),
+                    Some(term) => {
+                        spend(symbols, term.cost())?;
+                        stack.push(StackElem::Term(term.clone()))
+                    }
                     None => {
                         //println!("unknown variable {}", i);
                         return Err(error::Expression::UnknownVariable(*i));
                     }
                 },
-                Op::Value(term) => stack.push(StackElem::Term(term.clone())),
+                Op::Value(term) => {
+                    spend(symbols, term.cost())?;
+                    stack.push(StackElem::Term(term.clone()))
+                }
                 Op::Unary(unary) => {
                     match stack.pop() {
                         Some(StackElem::Term(term)) => stack.push(StackElem::Term(
@@ -612,13 +684,11 @@ impl Expression {
                     }
                 }
                 Op::Binary(binary) => match (stack.pop(), stack.pop()) {
-                    (Some(StackElem::Term(right_term)), Some(StackElem::Term(left_term))) => stack
-                        .push(StackElem::Term(binary.evaluate(
-                            left_term,
-                            right_term,
-                            symbols,
-                            extern_funcs,
-                        )?)),
+                    (Some(StackElem::Term(right_term)), Some(StackElem::Term(left_term))) => {
+                        spend(symbols, left_term.cost() + right_term.cost())?;
+                        let result = binary.evaluate(left_term, right_term, symbols, extern_funcs);
+                        stack.push(StackElem::Term(result?))
+                    }
                     (
                         Some(StackElem::Closure(params, right_ops)),
                         Some(StackElem::Term(left_term)),
@@ -626,11 +696,12 @@ impl Expression {
                         if params.iter().any(|p| values.contains_key(p)) {
                             return Err(error::Expression::ShadowedVariable);
                         }
+                        spend(symbols, copies(&left_term))?;
                         let mut values = values.clone();
                         stack.push(StackElem::Term(binary.evaluate_with_closure(
                             left_term,
                             right_ops,
-                            &params,
+                            params,
                             &mut values,
                             symbols,
                             extern_funcs,
@@ -643,11 +714,12 @@ impl Expression {
                         if params.iter().any(|p| values.contains_key(p)) {
                             return Err(error::Expression::ShadowedVariable);
                         }
+                        spend(symbols, copies(&right_term))?;
                         let mut values = values.clone();
                         stack.push(StackElem::Term(binary.evaluate_with_closure(
                             right_term,
                             left_ops,
-                            &params,
+                            params,
                             &mut values,
                             symbols,
                             extern_funcs,
@@ -659,7 +731,7 @@ impl Expression {
                     }
                 },
                 Op::Closure(params, ops) => {
-                    stack.push(StackElem::Closure(params.clone(), ops.clone()));
+                    stack.push(StackElem::Closure(params, ops));
                 }
             }
         }
@@ -720,6 +792,38 @@ impl Expression {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "release measurement, run explicitly on rackdog"]
+    fn regex_admission_measure() {
+        let mut patterns = vec![
+            (
+                "RED global".to_string(),
+                format!("(?i){}", r"\p{Any}".repeat(842)),
+            ),
+            ("RED scoped".to_string(), r"(?i:\p{Any})".repeat(491)),
+            ("longest measured bound CRED".to_string(), "a".repeat(15750)),
+            ("maximum CRED envelope".to_string(), "a".repeat(16 * 1024)),
+        ];
+        for length in [1000, 2000, 4000, 6000] {
+            patterns.push((format!("full scan {length}"), "a".repeat(length)));
+        }
+        for (name, pattern) in patterns {
+            let mut times = Vec::new();
+            for _ in 0..20 {
+                let started = std::time::Instant::now();
+                std::hint::black_box(super::regex_admitted(std::hint::black_box(&pattern)));
+                times.push(started.elapsed());
+            }
+            times.sort();
+            eprintln!(
+                "CHECK {name}: bytes={} median_us={:.3} max_us={:.3}",
+                pattern.len(),
+                (times[9].as_secs_f64() + times[10].as_secs_f64()) * 0.5e6,
+                times[19].as_secs_f64() * 1e6
+            );
+        }
+    }
+
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
